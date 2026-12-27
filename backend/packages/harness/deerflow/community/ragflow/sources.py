@@ -130,7 +130,7 @@ def cited_source_artifact(messages: list[dict[str, Any]], content: str, *, inclu
     return {"knowledge_sources": {"version": 1, "sources": list(sources.values())}} if sources else None
 
 
-def durable_source_artifact(messages: list[dict[str, Any]], content: str, *, max_chars: int) -> dict[str, Any] | None:
+def durable_source_artifact(messages: list[dict[str, Any]], content: str, *, max_chars: int, shared_sources: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """Project cited evidence into a bounded, self-contained batch export.
 
     The report may already be truncated. Only complete references in that
@@ -139,10 +139,27 @@ def durable_source_artifact(messages: list[dict[str, Any]], content: str, *, max
     This does not persist arbitrary child artifacts or fetch provider data.
     """
     artifact = cited_source_artifact(messages, content, include_omissions=True)
-    if artifact is None:
+    # Shared sources come from the executor's validated, attempt-local capture,
+    # including sources retained across compaction. Never resolve a bare link
+    # against a provider or accept unfinished citation destinations.
+    from pydantic import ValidationError
+
+    from deerflow.knowledge.contract import KnowledgeSource
+
+    shared_records = {}
+    referenced = set(re.findall(r"\]\(#knowledge-source-([a-f0-9]{32})\)", content))
+    for raw in (shared_sources or [])[:100]:
+        try:
+            source = KnowledgeSource.model_validate(raw)
+        except (ValidationError, TypeError):
+            continue
+        if isinstance(raw, Mapping) and raw.get("id") == source.id and source.id in referenced:
+            shared_records[source.id] = source.model_dump(mode="json", exclude_none=True)
+    if artifact is None and not shared_records:
         return None
-    candidates = artifact["knowledge_sources"]["sources"]
-    payload = {"version": 1, "sources": [], "omitted_count": len(candidates) + artifact["knowledge_sources"]["omitted_count"]}
+    native = artifact["knowledge_sources"] if artifact else {"sources": [], "omitted_count": 0}
+    candidates = native["sources"]
+    payload = {"version": 1, "sources": [], "omitted_count": len(candidates) + native["omitted_count"] + len(shared_records)}
     # Reserve the largest omission counter and the complete JSON envelope.
     remaining = max_chars - len(json.dumps({"knowledge_sources": payload}, ensure_ascii=False))
     if remaining < 0:
@@ -161,6 +178,15 @@ def durable_source_artifact(messages: list[dict[str, Any]], content: str, *, max
         pages = source.get("pages")
         record["pages"] = sorted({page for page in pages[:100] if isinstance(page, int) and not isinstance(page, bool) and 1 <= page <= 1_000_000}) if isinstance(pages, list) else []
         record["truncated"] = source.get("truncated") is True
+        cost = len(json.dumps(record, ensure_ascii=False)) + (2 if payload["sources"] else 0)
+        if cost > remaining:
+            continue
+        payload["sources"].append(record)
+        remaining -= cost
+        payload["omitted_count"] -= 1
+    for record in shared_records.values():
+        if len(payload["sources"]) >= 100:
+            break
         cost = len(json.dumps(record, ensure_ascii=False)) + (2 if payload["sources"] else 0)
         if cost > remaining:
             continue

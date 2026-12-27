@@ -67,10 +67,10 @@ export type SubagentBatchItem = {
 
 export type SubagentBatchEvidenceSource = {
   id: string;
-  provider: "ragflow";
-  dataset_id: string;
-  document_id: string;
-  chunk_id: string;
+  provider: string;
+  dataset_id: string | null;
+  document_id: string | null;
+  chunk_id: string | null;
   dataset_name: string;
   document_name: string;
   text: string;

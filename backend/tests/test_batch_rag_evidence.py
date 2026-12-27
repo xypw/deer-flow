@@ -162,7 +162,8 @@ async def test_cited_evidence_survives_worker_database_reopen_and_export(env, mo
 
 
 @pytest.mark.asyncio
-async def test_real_subagent_graph_captures_artifact_for_durable_export(env, monkeypatch, tmp_path):
+@pytest.mark.parametrize("shared", [False, True])
+async def test_real_subagent_graph_captures_artifact_for_durable_export(env, monkeypatch, tmp_path, shared):
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.tools import StructuredTool
@@ -178,8 +179,17 @@ async def test_real_subagent_graph_captures_artifact_for_durable_export(env, mon
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "graph"))
-    content, messages = retrieval()
-    artifact = messages[0]["artifact"]
+    if shared:
+        from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+        from deerflow.knowledge.sources import format_result
+
+        source = KnowledgeSource(provider="lightrag", title="Shared source", excerpt="Evidence")
+        content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source)]), max_chars_per_chunk=1000, max_total_chars=2000)
+        expected_sources = [source.model_dump(mode="json", exclude_none=True)]
+    else:
+        content, messages = retrieval()
+        artifact = messages[0]["artifact"]
+        expected_sources = artifact["knowledge_sources"]["sources"]
 
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -195,12 +205,15 @@ async def test_real_subagent_graph_captures_artifact_for_durable_export(env, mon
         assert env.result.status is module.SubagentStatus.COMPLETED, env.result.error
         assert env.result.result == content
         captured = [m for m in env.result.ai_messages if m["type"] == "tool"]
-        assert captured[0]["artifact"] == artifact
+        if shared:
+            assert env.result.knowledge_sources == expected_sources
+        else:
+            assert captured[0]["artifact"] == artifact
         monkeypatch.setattr(batch_service, "SubagentStatus", module.SubagentStatus)
         batch = await execute(env)
         row = (await env.repo.list_items(batch["id"], user_id="user-1", include_result=True))[0]
         assert row["status"] == "succeeded"
-        assert row["result_artifact"]["knowledge_sources"]["sources"] == artifact["knowledge_sources"]["sources"]
+        assert row["result_artifact"]["knowledge_sources"]["sources"] == expected_sources
     finally:
         module._shutdown_isolated_subagent_loop()
 
@@ -447,3 +460,55 @@ async def test_http_export_checks_permission_thread_and_batch_owner(env, monkeyp
         assert row["result_artifact"]["knowledge_sources"]["sources"][0]["text"] == "Original evidence"
     else:
         assert "Original evidence" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_mixed_shared_evidence_survives_worker_and_database_reopen(env, monkeypatch, mixed):
+    from app.gateway.routers import subagent_batches as router
+    from deerflow.knowledge.sources import KnowledgeSource, citation
+
+    native_report, env.result.ai_messages = retrieval() if mixed else ("", [])
+    cited = KnowledgeSource(provider="lightrag", title="Shared", excerpt="Captured passage", dataset_name="Shared KB")
+    unused = KnowledgeSource(provider="lightrag", title="Uncited", excerpt="Unrelated passage")
+    incomplete = KnowledgeSource(provider="lightrag", title="Incomplete", excerpt="Truncated passage")
+    env.result.result = native_report + "\n" + citation(cited) + "\n" + citation(incomplete)[:-1]
+    env.result.knowledge_sources = [s.model_dump(mode="json", exclude_none=True) for s in (cited, unused, incomplete)]
+    batch = await execute(env)
+    await env.service.stop()
+    await close_engine()
+    await init_engine_from_config(env.db)
+    repo = SubagentBatchRepository(get_session_factory())
+    env.result.knowledge_sources.clear()
+    monkeypatch.setattr(router, "get_current_user", AsyncMock(return_value="user-1"))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(subagent_batch_repo=repo, subagent_batches_available=False)))
+    response = await router.export_batch_results.__wrapped__(thread_id="thread-1", batch_id=batch["id"], request=request)
+    row = [json.loads(line) async for line in response.body_iterator][0]
+    records = row["result_artifact"]["knowledge_sources"]["sources"]
+    if mixed:
+        assert records[0]["provider"] == "ragflow"
+    assert records[int(mixed) :] == [cited.model_dump(mode="json", exclude_none=True)]
+    reader = batch_service.SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=SimpleNamespace())
+    try:
+        detail = await reader.read_browser_batch_item(batch_id=batch["id"], user_id="user-1", thread_id="thread-1", position=0)
+        assert detail["evidence"]["sources"][int(mixed)]["text"] == cited.excerpt
+        assert detail["evidence"]["sources"][int(mixed)]["id"] == cited.id
+        assert await reader.read_browser_batch_item(batch_id=batch["id"], user_id="other", thread_id="thread-1", position=0) is None
+    finally:
+        await reader.stop()
+
+
+def test_shared_evidence_budget_counts_only_complete_captured_citations():
+    from deerflow.community.ragflow.sources import durable_source_artifact
+    from deerflow.knowledge.sources import KnowledgeSource, citation
+
+    large = KnowledgeSource(provider="lightrag", title="large", excerpt="x" * 4000)
+    small = KnowledgeSource(provider="lightrag", title="small", excerpt='Quoted "small"')
+    uncited = KnowledgeSource(provider="lightrag", title="uncited", excerpt="unused")
+    records = [source.model_dump(mode="json", exclude_none=True) for source in (large, small, uncited)]
+    forged = {**records[2], "excerpt": "forged"}
+    sources = [*records, records[1], forged]
+    report = citation(large) + "\n" + citation(small) + "\n" + citation(uncited)[:-1]
+    evidence = durable_source_artifact([], report, max_chars=500, shared_sources=sources)
+    assert len(json.dumps(evidence, ensure_ascii=False)) <= 500
+    assert evidence["knowledge_sources"] == {"version": 1, "sources": [records[1]], "omitted_count": 1}

@@ -102,7 +102,38 @@ def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
     sources: list[dict[str, Any]] = []
     read_omissions = max(0, len(raw_sources) - 100)
     for source in raw_sources[:100]:
-        if not isinstance(source, dict) or source.get("provider") != "ragflow":
+        if not isinstance(source, dict):
+            continue
+        if "excerpt" in source:
+            from pydantic import ValidationError
+
+            from deerflow.knowledge.contract import KnowledgeSource
+
+            try:
+                shared = KnowledgeSource.model_validate(source)
+            except (ValidationError, TypeError):
+                continue
+            if shared.id != source.get("id"):
+                continue
+            if len(shared.excerpt) > 16_000:
+                read_omissions += 1
+                continue
+            sources.append(
+                {
+                    "id": shared.id,
+                    "provider": shared.provider,
+                    "dataset_id": None,
+                    "document_id": None,
+                    "chunk_id": None,
+                    "dataset_name": shared.dataset_name or shared.provider,
+                    "document_name": shared.title,
+                    "text": shared.excerpt,
+                    "pages": [shared.page] if shared.page is not None else [],
+                    "truncated": False,
+                }
+            )
+            continue
+        if source.get("provider") != "ragflow":
             continue
         if not all(isinstance(source.get(field), str) for field in _BROWSER_EVIDENCE_FIELDS):
             continue
@@ -1261,6 +1292,7 @@ class SubagentBatchService:
                 getattr(result, "ai_messages", None) or [],
                 stored_result or "",
                 max_chars=self._config.max_result_chars,
+                shared_sources=getattr(result, "knowledge_sources", None),
             )
             acceptance_verdict = None
             if result.status is SubagentStatus.COMPLETED and item.get("acceptance_criteria"):
